@@ -1,0 +1,913 @@
+---
+title: 'STA 141A:  Predicting Wildfire Incidence in the United States'
+author: "Anika Bhandarkar"
+output:
+  html_document: default
+  pdf_document: default
+  word_document: default
+---
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# load libraries
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+library(pROC)
+library(randomForest)
+library(knitr)
+```
+
+## Abstract
+```{r}
+# The main task of this project was to develop predictive models for the 
+# incidence of notable wildfires in the United States. By using historical 
+# wildfire records from the Kaggle dataset *188 Million US Wildfires*, my analysis 
+# estimates the probability that at least one large wildfire occurs in a given state
+# during a given month. To focus on meaningful fires, I filtered the dataset 
+# to retain only fires with a final burned area of at least 300 acres. 
+# The wildfire records were aggregated into state-by-month units producing a 
+# panel dataset, describing wildfire activity across time and location. 
+# Exploratory data analysis highlights strong seasonal patterns and substantial 
+# geographic variation in wildfire incidence. Two predictive models were fitted 
+# which were a logistic regression baseline model and a decision tree model. I
+# decided to use decision tree as my second model because it captures nonlinear
+# relationships as well as handles interactions between predictors. And
+# then, they were evaluated using time-aware validation to avoid temporal leakage, 
+# and predictive performance was measured using the Area Under the ROC Curve (AUC). 
+# The results show that the logistic regression model achieves higher 
+# and more consistent predictive performance than the decision tree model. With the 
+# logistic regression model having an average AUC of 0.83 compared with about
+# 0.63 for the decision tree. This suggests that relatively smooth relationships 
+# between predictors and wildfire occurrence explain much of the variation in 
+# the data.
+```
+
+# 1. Data Preprocessing
+```{r}
+## 1.1 Raw Dataset
+# The analysis uses historical wildfire records which were derived from the 
+# Kaggle dataset 188 Million US Wildfires. The dataset contains information on
+# wildfire ignition location, discovery data, and final burned area for 
+# wildfires across the contiguous United States. Key variables include the 
+# wildfire discovery date, geographic coordinates, state identifier, and final
+# burned area. Because the dataset records discovery time using the variables 
+# FIRE_YEAR and DISCOVERY_DOY, a standard calendar date variable was constructed
+# to facilitate temporal analysis.
+
+## 1.2 Defining Notable Fires
+# Wildfires are very variable in size, which range from small fires that burn
+# only a fraction of an acre to extremely large fires that spread across
+# thousands of acres. When looking at the full dataset, it becomes clear that
+# the vast majority of fires are very small and are typically contained quickly
+# after ignition. Because these small fires occur so frequently, they dominate
+# the dataset and can make it difficult to focus on the fires that have the
+# greatest environmental and operational impact. Including every fire in the 
+# analysis could also create a strong class imbalance problem when building 
+# predictive models. In other words, the model would mostly learn patterns from
+# the many small fires while paying less attention to the larger and more 
+# significant fires that wildfire management agencies are most concerned about.
+# Since the goal of this project is to better understand and predict meaningful
+# wildfire events, it makes sense to focus on fires that represent a more
+# substantial threat. For this reason, I define notable fires as one that burns
+# at least 300 acres. This threshold helps separate routine, quickly contained
+# fires from larger fires that require more resources to control and are more
+# likely to affect ecosystems, property, and public safety. The 300-acre
+# threshold is also consistent with wildfire classification systems used by fire
+# management agencies, where fires above certain size thresholds are treated as
+# more significant incidents. To focus on the analyssi on these more impactful
+# events, the dataset was filtered to retain only fires with a final burned area
+# of 300 acres or greater. By narrowing the dataset in this way, the analysis
+# becomes more focused on the types of fires that are most relevant for wildfire
+# risk prediction and management.
+
+## 1.3 Spatial and Temporal Units
+# To build a prediction model, the wildfire records first needed to be
+# reorganized into a structure that could be used for modeling. Instead of
+# treating each individual fire as a separate observation, the data were
+# aggregated into state-by-month units. This means that wildfire activity was 
+# summarized for each state during each month of each year. The spatial unit
+# used in this analysis is the US state. States provide a geographic level that
+# is both meaningful and interpretable when studying wildfire patterns. Using 
+# smaller spatial units such as counties or grid cells could potentially provide
+# more detailed information, but doing so would also create many locations with
+# very few fires or no fires at all. This would make the data extremely sparse
+# and more difficult to model reliably. By using states instead, the dataset
+# remains large enough within each region to identify patterns while still
+# capturing geographic differences in wildfire activity. The temporal unit used
+# in this analysis is the month. Wildfires tend to follow strong seasonal
+# patterns throughout the year, often increasing during warmer and drier months
+# and decreasing during cooler or wetter periods. Aggregating the data by month
+# allows the model to capture these seasonal trends while still keeping a
+# manageable number of observations. If the data were aggregated by day, the
+# dataset would become much larger but also much noisier, while aggregating by
+# year would hide important seasonal variation. After this aggregation step, the
+# dataset was structured so that each observation represents wildfire activity
+# for a specific state during a specific month and year. In other words, each
+# row in the final dataset corresponds to (State, Year, Month). This structure
+# makes it possible to model the probability that a notable wildfire occurs in a
+# given state during a given month.
+
+## 1.4 Outcome Variable
+# The prediction task in this project is a binary classification problem, which
+# means that the model will predict whether a wildfire event occurred or did not
+# occur within a specific region and time period. For each combination of state,
+# year, and month, an outcome variable called FireOccurred is created. This
+# variable indicates whether at least one notable wildfire happened in that
+# state during that particular month. The variable is defined:
+#       - FireOccurred = 1 if at least one notable wildfire occurred in that
+#         state during the month
+#       - FireOccurred = 0 if no notable wildfires occurred in that state during
+#         the month
+# By defining the outcome this way, the model focuses on predicting the presence
+# or absence of wildfire activity rather than the exact number or size of fires.
+# This makes the prediction problem more simple and makes it easy to interpret
+# the results. Using a binary outcome is also useful because the wildfire
+# occurrence can be viewed as a risk prediction problem. For example, the model
+# can estimate the probability that a wildfire will occur in a particular state
+# during a given month based on historical patterns and environmental factors.
+# These predictions could help identify higher-risk periods and locations,
+# which may support wildfire preparedness. This binary variable allows the
+# dataset to be structured in a way that is suitable for common classification
+# models, like logistic regression, decision trees, or other machine learning
+# methods used to predict wildfire occurrence. 
+
+## 1.5 Predictor Variables
+# In order to predict whether a wildfire might occur in a given state and month,
+# several predictor variables were created to capture patterns that influence
+# wildfire activity. These predictors are designed to reflect both temporal
+# trends (how wildfire risk changes over time) and spatial differences (how 
+# wildfire activity varies across different regions). One important predictor
+# is the month of the year. Wildfires often follow strong seasonal patterns, 
+# with higher activity typically occurring during warmer and drier months and 
+# lower activity during cooler or wetter months. By including the month as a 
+# predictor, the model can account for these seasonal trends and can learn which
+# times of the year are generally associated with higher wildfire risk. Another
+# predictor is the state identifier, which shows geographic variation in
+# wildfire activity. Different states experience different climates, vegetation
+# types, and land management practices, which influence wildfire occurrence.
+# Two additional predictors were created to showcase recent wildfire history, 
+# which may influence the likelihood of future fires. The first is the number of
+# fires that occurred in the previous month within the same state. This variable
+# helps show short-term patterns in wildfire activity. The second variable is
+# the number of fires that occurred in the same month during the previous year. 
+# This predictor captures longer-term seasonal patterns and recurring wildfire
+# behavior from year to year. These predictors allow the model to incorporate
+# both seasonal patterns and historical wildfire behavior when estimating
+# the probability that a wildfire will occur.
+
+## 1.6 Missing Data
+# Before I wanted to start making predictive models I wanted to filter out and 
+# clean my data, so there are no inconsistencies with my data collection. I 
+# first checked the structure of the dataset to understand the number of
+# observations and the variables using the functions such as dim(), names(), and
+# str(). This helped me see what types of variables were present in the dataset
+# and whether they were stored as numeric values or character strings.
+# Understanding the data types is important because certain statistical models
+# require variables to be formatted correctly before analysis. 
+# Moreover, I examined the dataset for missing values using is.na() and calculated
+# the total number of missing values for each variable. Some variables contained
+# a large number of missing values, particularly the fields related to incident
+# reporting and containment time. Because these variables were not directly
+# necessary for the exploratory analysis, I focused on the key variables that
+# describe wildfire characteristics, such as FIRE_YEAR, FIRE_SIZE, STATE,
+# LATITUDE, and LONGITUDE. I also checked for duplicate observations using the 
+# duplicated() function to ensure that the dataset did not contain repeated 
+# records that could bias the analysis. No major duplication issues were found 
+# in the sampled dataset. After confirming the overall structure and quality of 
+# the data, I generated summary statistics to identify any unusual values or 
+# potential data entry issues. Finally, I created a new variable called
+# FIRE_DATE by combining the FIRE_YEAR and DISCOVERY_DOY variables. This allowed
+# the wildfire discovery information to be stored as a proper date format, which
+# can be useful for analyzing wildfire patterns over time. After completing these 
+# cleaning and preprocessing steps, I moved on to exploratory data analysis to 
+# better understand temporal, geographic, and size-related patterns in wildfire 
+# activity.
+
+## 1.7 Dataset Summary
+# After defining notable fires, constructing the state-by-month units, creating
+# the outcome variable, and generating predictor variables, the wildfire records
+# were aggregated into a final dataset used for predictive modeling. Each row
+# in the dataset represents wildfire activity for a specific state during a 
+# specific month and year. The table below summarizes the structure of the final
+# modeling dataset.
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+
+# load raw wildfire data
+wildfires <- read.csv("wildfires_sample_100k.csv")
+
+# create proper date from FIRE_YEAR and DISCOVERY_DOY
+wildfires$FIRE_DATE <- as.Date(
+  paste(wildfires$FIRE_YEAR, wildfires$DISCOVERY_DOY),
+  format = "%Y %j"
+)
+
+# extract month
+wildfires$MONTH <- as.integer(format(wildfires$FIRE_DATE, "%m"))
+wildfires$YEAR  <- wildfires$FIRE_YEAR
+
+# define notable fires: final burned area >= 300 acres
+notable_fires <- wildfires %>%
+  filter(!is.na(FIRE_SIZE), FIRE_SIZE >= 300,
+         !is.na(STATE), !is.na(YEAR), !is.na(MONTH))
+
+# count notable fires by state-year-month
+monthly_counts <- notable_fires %>%
+  group_by(STATE, YEAR, MONTH) %>%
+  summarise(FireCount = n(), .groups = "drop")
+
+# create full state-year-month grid so 0 months are included
+all_states <- sort(unique(wildfires$STATE[!is.na(wildfires$STATE)]))
+all_years  <- sort(unique(wildfires$YEAR[!is.na(wildfires$YEAR)]))
+all_months <- 1:12
+
+model_data <- expand.grid(
+  STATE = all_states,
+  YEAR = all_years,
+  MONTH = all_months
+) %>%
+  as_tibble() %>%
+  left_join(monthly_counts, by = c("STATE", "YEAR", "MONTH")) %>%
+  mutate(
+    FireCount = ifelse(is.na(FireCount), 0, FireCount),
+    FireOccurred = ifelse(FireCount > 0, 1, 0)
+  ) %>%
+  arrange(STATE, YEAR, MONTH)
+
+# create lagged predictors
+model_data <- model_data %>%
+  group_by(STATE) %>%
+  arrange(YEAR, MONTH, .by_group = TRUE) %>%
+  mutate(
+    Fires_LastMonth = lag(FireCount, 1, default = 0),
+    Fires_LastYear  = lag(FireCount, 12, default = 0)
+  ) %>%
+  ungroup()
+
+# look at first few rows
+head(model_data)
+
+dataset_summary <- data.frame(
+  Feature = c(
+    "Number of observations",
+    "Time span",
+    "Spatial unit",
+    "Temporal unit",
+    "Outcome variable",
+    "Predictor variables"
+  ),
+  Value = c(
+    nrow(model_data),
+    paste(min(model_data$YEAR), "-", max(model_data$YEAR)),
+    "U.S. state",
+    "Month",
+    "FireOccurred",
+    "Month, State, Fires_LastMonth, Fires_LastYear"
+  )
+)
+
+dataset_summary
+
+data.frame(
+  Variable = c("STATE","YEAR","MONTH","FireOccurred",
+               "Fires_LastMonth","Fires_LastYear"),
+  Description = c(
+    "U.S. state identifier",
+    "Year of observation",
+    "Month of observation",
+    "Binary indicator of wildfire occurrence",
+    "Number of fires in the previous month",
+    "Number of fires in the same month of previous year"
+  )
+)
+```
+
+```{r}
+# number of rows and columns
+# first num = rows
+# second num = columns
+dim(wildfires)
+
+# variable names
+names(wildfires)
+
+# data types of each variable
+str(wildfires)
+
+# missing vals per var
+na_counts <- colSums(is.na(wildfires))
+na_counts[na_counts > 0]
+
+# total missing values
+sum(is.na(wildfires))
+
+# check for duplicate rows
+sum(duplicated(wildfires))
+
+# summary for possible data issues
+summary(wildfires)
+
+# The wildfire dataset contains a large number of observations and variables
+# describing fire characteristics, location, timing, and reporting information.
+# The initial dataset shows a mix of numeric and character variables, including
+# some ID fields and categorical descriptions. The examples are FIRE_YEAR,
+# FIRE_SIZE, LATITUDE, and the categorical fields like STAT_CAUSE_DESCR.
+# A major quality issue is the high number of missing values in some variables, 
+# particularly incident related fields and containment time information. For
+# instance, COMPLEX_NAME, MTBS_ID, and ICS_209_NAME contain many NAs, and
+# variables such as DISCOVERY_TIME and CONT_TIME also has a lot of missing
+# values. Some of the variables that represent categories (like STATE,
+# OWNER_DESCR, and FIRE_SIZE_CLASS) are stored as character strings and may need 
+#to be converted into factors for analysis. The FIRE_SIZE variable appears 
+# highly skewed, with many small fires and few large # values, which may influence 
+# summary statistics and modeling. The dataset is informative but it requires 
+# cleaning and handling of missing data before deeper analysis. 
+
+# create FIRE_DATE using year and DOY
+wildfires$FIRE_DATE <- as.Date(
+  paste(wildfires$FIRE_YEAR, wildfires$DISCOVERY_DOY),
+  format = "%Y %j"
+)
+
+# check result
+head(wildfires$FIRE_DATE)
+```
+## 2. Exploratory Data Analysis
+```{r}
+# The goal of this exploratory data analysis is to identify patterns in wildfire
+# activity and motivate the modeling choices used later in the prediction task.
+# In particular, the analysis focuses on temporal trends, seasonal patterns, 
+# and geographic variation.
+
+## 2.1 Wildfire Counts
+notable_per_year <- wildfires %>%
+  filter(FIRE_SIZE >= 300) %>%
+  group_by(FIRE_YEAR) %>%
+  summarise(count = n())
+
+# create line plot
+ggplot(notable_per_year, aes(x = FIRE_YEAR, y = count)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Annual Number of Notable Wildfires (300 Acres +)",
+    x = "Year",
+    y = "Number of Fires"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+## Interpretation
+# The number of wildfires varies across years rather than remaining constant. 
+# Some years experience noticeably higher wildfire activity,
+# which suggests that wildfire risk fluctuates over time. These fluctuations
+# may be influenced by factors such as climate conditions, drought severity, and
+# vegetation patterns. This temporal variation motivates including year-related
+# information and historical wildfire counts in the predictive models. Because
+# wildfire activity is not independent across time, predictors such as
+# fire in the previous month or previous year may help capture these temporal
+# dependencies. Furthermore, the number of fires varies noticeably from year to year
+# rather than remaining constant. For instance, wildfire activity appears lower
+# during some years in the early 1990s, increases toward the late 1990s and 
+# early 2000s, and reaches a clear peak around the mid-2000s. After this peak,
+# the number of fires declines somewhat but continues to fluctuate over time. 
+# These changes suggest that wildfire activity is influenced by factors that
+# vary from year to year, such as climate conditions, drought levels, vegetation
+# dryness, and human activity. The large spike around 2006 indicates that
+# certain years can experience unusually high wildfire activity, which 
+# highlights the importance of accounting for temporal variation when building
+# predictive models. From a modeling perspective, this pattern suggests that
+# wildfire occurrence is not independent across time. Instead, wildfire activity
+# in one period may be related to conditions in recent months or previous years.
+# Moreover, this observation also includes lagged wildfire variables, like the 
+# number of fires in the previous month or the same month in the previous year, as 
+# predictors in the model. These variables allow the model to capture short-term
+# and seasonal temporal patterns that may influence the probability of wildfire
+# occurrence.
+```
+
+```{r}
+## 2.2 Seasonal Pattern of Wildfires
+fires_by_month <- wildfires %>%
+  filter(FIRE_SIZE >= 300) %>%
+  group_by(MONTH) %>%
+  summarise(count = n())
+
+# convert numeric months to labels
+fires_by_month$MONTH <- factor(
+  fires_by_month$MONTH,
+  levels = 1:12,
+  labels = month.abb
+)
+
+ggplot(fires_by_month, aes(x = MONTH, y = count, group = 1)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Seasonal Pattern of Wildfires",
+    x = "Month",
+    y = "Number of Fires"
+  ) +
+  theme_minimal()
+
+# average number of fires per month
+fires_by_month %>%
+  arrange(desc(count))
+```
+```{r}
+## Interpretation
+# The plot shows the number of wildfires occurring in each month of the year. A
+# clear seasonal pattern is visible in the data as well. Wildfire activity 
+# increases steadily from the winter months into the spring and reaches its
+# highest levels during the summer. The peak wildfire activity appears between
+# June and August, when the number of fires is substantially higher than the 
+# other months. After the summer peak, wildfire counts begin to decline through
+# the fall and reach their lowest levels during the winter months, particularly
+# November and December. This seasonal trend likely reflects environmental
+# conditions that influence wildfire risk. During the summer, warmer temperatures,
+# lower humidity, and drier vegetation create conditions that make wildfire
+# ignition and spread more. In constrast, cooler temperatures and increased 
+# precipitation during the winter would reduce the likelihood of wildfire 
+# activity. This strong seasonal pattern suggests that time of year plays an
+# important role in wildfire occurrence. As a result, month is included as a 
+# predictor variable in the predictive model. Including the month variable
+# allows the model to capture recurring seasonal patterns in wildfire risk and
+# improve predictions of when wildfires are most likely to occur. Additionally,
+# to the visual line plot I added a chart that shows the month that had the most
+# wildfires. A summary of monthly wildfire counts confirms the seasonal pattern
+# that is observed in the plot. The highest number of notable fires occurs 
+# during the summer months, particularly in June, July, and August, with August
+# having the largest number of wildfires in the dataset. This pattern is
+# consistent with environmental conditions during the summer, when higher 
+# temperatures, lower humidity, and dry vegetation increase the likelihood of
+# wildfire ignition and spread. This strong seasonal variation observed in the
+# data supports including month as a predictor variable in the predictive 
+# modeling stage.
+```
+
+```{r}
+## 2.3 Spatial Variation in Wildfire Occurrence
+state_counts <- wildfires %>%
+  filter(FIRE_SIZE >= 300) %>%
+  group_by(STATE) %>%
+  summarise(count = n()) %>%
+  arrange(desc(count))
+
+top10_states <- head(state_counts, 10)
+
+ggplot(top10_states,
+       aes(x = reorder(STATE, count), y = count)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  labs(
+    title = "Top 10 States by Number of Wildfires",
+    x = "State",
+    y = "Number of Fires"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+## Interpretation:
+# The bar chart shows the states with the highest number of recorded wildfires
+# in the dataset. The results indicate that wildfire activity is not evenly 
+# distributed across the United States. Instead, certain states experience
+# substantially higher wildfire counts than others. States like California,
+# Texas, and Georgia seem to be among those with the highest wildfire 
+# incidence. This spatial variation may reflect differences in climate,
+# vegetation, and land use, and human activity across the regions. For example,
+# western states often experience drier climates and large forested areas, which
+# may contribute to higher wildfire risk. Similarly, some southeastern areas
+# also report frequent wildfire activity due to vegetation density and seasonal
+# dryness. This clear geographic differences observed in the plot suggest that
+# location plays an important role in wildfire occurrence as well. Because 
+# wildfire risk varies across states, the state identifier is included as a
+# predictor variable in the predictive model. Including the state variable
+# allows the model to account for regional differences in environmental
+# conditions and wildfire behavior.
+```
+
+```{r}
+# Overall, the exploratory analysis highlights three key patterns in wildfire
+# activity, temporal variation across years, strong seasonal patterns within
+# each year, and substantial geographic variation across states. These patterns
+# directly motivate the choice of predictor variables used in the predictive
+# model. In particular, the month variable captures seasonal wildfire risk,
+# the state variable accounts for geographic differences in wildfire activity,
+# and lagged wildfire counts help capture temporal dependence in fire 
+# occurrence.
+```
+
+## 3. Modeling
+```{r}
+## 3.1 Baseline Model: Logistic Regression
+# The baseline model used in this analysis is logistic regression. Because the
+# outcome variable (FireOccurred) is binary, logistic regression is a natural
+# choice for modeling the probability that at least one notable wildfire occurs
+# in a given state during a given month. Logistic regression is widely used for
+# classification problems and shows a relationship between predictor variables
+# and the probability of an event occurring.
+
+# The predictors included in the baseline model are:
+#     - MONTH: captures seasonal patterns in wildfire activity
+#     - STATE: accounts for geographic differences across regions in the US
+#     - Fires_LastMonth: shows short-term temporal differences
+#     - Fires_LastYear: shows recurring seasonal patterns from previous years
+
+# fit logistic regression model
+baseline_model <- glm(
+  FireOccurred ~ MONTH + STATE + Fires_LastMonth + Fires_LastYear,
+  data = model_data,
+  family = binomial
+)
+
+# view model summary
+summary(baseline_model)
+
+# The logistic regression model can be written as:
+#
+# logit(P(FireOccurred = 1)) =
+#   beta_0 + beta_1(MONTH) + beta_2(STATE) +
+#   beta_3(Fires_LastMonth) + beta_4(Fires_LastYear)
+# where logit(p) = log(p / (1-p))
+# The model estimates how the predictors influence the probability that a 
+# wildfire occurs in a given state and month.
+```
+```{r}
+## Interpretation of Logistic Regression
+# The baseline predictive model used in this analysis is a logistic regression
+# model, which estimates the probability that at least one notable wildfire 
+# occurs in a given state and month. Because the outcome variable (FireOccurred)
+# is binary, logistic regression is an appropriate modeling approach for 
+# estimating event probabilites. The model includes four predictors month, state,
+# number of fires in the previous month, and number of fires in the same month
+# of the previous year. The regression output provides coefficient estimates,
+# standard errors, and significance levels that indicate how strongly each
+# predictor influences wildfire occurrence. One of the most important
+# predictors in the model is Fires_LastMonth, which has a positive and highly
+# significant coefficient (p < 2e-16). This suggests that wildfire occurrence
+# shows short-term temporal dependence. In other words, when more fires 
+# occurred in the previous month, the probability of a wildfire occurring in
+# the current month increases. Similiarly, Fire_LastYear also has a positive
+# and hihgly significant coefficient (p < 2e-16). This indicates that wildfire
+# activity tends to follow recurring seasonal patterns across years. If a
+# wildfire occurred in the same month during the previous year, the probability
+# of wildfire occurrence in the current year is higher. The month variable also
+# shows statistical significance (p = 0.005), indicating that the time of year 
+# influences wildfire risk. This result is consistent with the exploratory data
+# analysis, which showed strong seasonal patterns in wildfire activity,
+# particularly during the summer months when environmental conditions are more
+# favorable for fire ignition and spread. Moreover, the coefficients for the state 
+# variable represent geographic differences in wildfire occurrence across 
+# regions. Because one state is treated as the reference category, the 
+# coefficients for other states indicate whether wildfire risk is higher or
+# lower which is relative to that baseline state. Several states have 
+# statistically significant coefficients, suggesting that wildfire
+# occurrence varies across geographic regions due to differences in climate, 
+# vegetation, and land use. The logistic regression results support the 
+# patterns identified during exploratory analysis. Temporal factors such as 
+# recent wildfire activity and seasonal timing play an important role in
+# wildfire occurrence, while geographic location also contributes to 
+# differences in wildfire risk. Thus, these results demonstrate that the predictors
+# chosen for the model are meaningful and help explain variation in wildfire
+# occurrence across space and time. The model fit statistics provide 
+# additional information about model performance. The null deviance (6860.9)
+# represents the deviance of a model with no predictors, while the residual
+# deviance (5251.0) reflects the deviance after including the predictors in
+# the model. This reduction in deviance showcases that the predictor 
+# variables help explain variation in wildfire occurrence. The AIC value (5361)
+# can be used to compare this model with other models, where lower values
+# show better model fit.
+```
+
+
+```{r}
+## 3.2 Model of Choice: Decision Tree
+
+library(rpart)
+library(rpart.plot)
+
+# I used a decision tree model as my second predictive model. Decision trees
+# partition the data into subsets based on predictor variables and are capable
+# of capturing nonlinear relationships and interactions between predictors.
+# This allows the model to potentially identify more complex wildfire patterns
+# compared to the logistic regression. Because the tree splits variables,
+# it can naturally capture interactions between predictors. For example,
+# wildfire risk may depends not only on the month of the year but also whether
+# fires occurred recently, and the decision tree can represent conditional 
+# relationships through the different branches of the tree. Some downsides of
+# decision trees may be how they are sensitive to the specific training data
+# and may produce unstable predictions if the tree is too complicated. This may
+# lead to high variance causing overfitting, which is why the model should be
+# evaluating using cross-validation.
+
+tree_model <- rpart(
+  FireOccurred ~ MONTH + STATE + Fires_LastMonth + Fires_LastYear,
+  data = model_data,
+  method = "class"
+)
+
+# print tree summary
+print(tree_model)
+
+# visualize the tree
+rpart.plot(tree_model)
+```
+```{r}
+## Interpretation of the Decision Tree
+# The decision tree identifies several patterns that influence the probability
+# of wildfire occurrence. The first split in the tree is based on the variable
+# Fires_LastYear, which indicates whether at least one wildfire occurred in the
+# same month during the previous year. When no wildfire occurred in the previous
+# year (Fires_LastYear < 1), the predicted probability of a wildfire in the 
+# current month is relatively low, approximately 4%, and this case accounts for
+# the majority of observations in the dataset. This suggests that wildfire 
+# activity tends to exhibit temporal persistence, where previous wildfire 
+# activity may increase the likelihood of future fires. If a wildfire did occur
+# in the same month during the previous year (Fires_LastYear >= 1), the 
+# probability of wildfire occurrence increases substantially. In this subset of
+# the data, the model further splits based on the state and the month, indicating
+# that both geographic location and seasonal timing play important roles in
+# wildfire risk. For certain states, wildfire probability remains relatively
+# low even when a fire occurred in the previous year, with predicted probabilities
+# around 17%. However, in other states particularly those commonly associated
+# with wildfire activity, the model identifies seasonal patterns. In these
+# regions, the month becomes an important factor. For example, wildfire 
+# probability increases when the month is later in the year and even higher 
+# probabilites occur during particular seasonal ranges. The highest predicted
+# wildfire probability in the tree occurs for observations where a wildfire
+# occurred in the previous year and the month falls within a high-risk 
+# seasonal window. In these cases, the model predicts wildfire occurrence with
+# a probability of approximately 58%, suggesting that wildfire activity is
+# strongly influenced by a combination of past wildfire history and seasonal 
+# conditions. The decision tree highlights three key predictors of wildfire
+# occurrence previous wildfire activty, seasonal timing, and geographic
+# location. These findings show patterns observed during the exploratory data
+# analysis, where wildfire activity showed strong seasonal variation and 
+# geographic differences across states. Compared with logistic regression, the
+# decision tree model has the positive of capturing nonlinear relationships and
+# interactions between predictors, allowing it to identify combinations of
+# factors that lead to higher wildfire risk.
+```
+
+## 4. Modeling Fitting and Validation
+```{r}
+# I wanted to make sure my two models: logistic and decision tree were good at 
+# prediction with respect to the structure of the data. Because wildfire data are 
+# time-dependent, random train/test splits would risk data leakage by allowing 
+# future observations to influence predictions for the past. To avoid this, I will 
+# use a time-aware validation approach where models are trained on earlier years 
+# and tested on the following year.
+
+# load libraries
+library(dplyr)
+library(rpart)
+library(pROC)
+library(ggplot2)
+
+## 4.1 Prepare data for time-aware validation
+# single time index so dataset can be ordered chronologically
+model_data <- model_data %>%
+  mutate(time_index = YEAR * 12 + MONTH) %>%
+  arrange(time_index)
+
+# check years avaliable in modeling dataset
+years <- sort(unique(model_data$YEAR))
+years
+
+## 4.2 Time-aware cross validation
+
+# In each iteration: train on all years up to year t and test on year t+1
+
+# create empty vectors to store AUC values for each validation fold
+logit_auc <- c()
+tree_auc  <- c()
+test_years <- c()
+
+# start at the 5th available year so the training set is not too small
+for (i in 5:(length(years) - 1)) {
+
+  # define training years and test year
+  train_years <- years[1:i]
+  test_year   <- years[i + 1]
+
+  # split data into training and test sets
+  train_data <- model_data %>%
+    filter(YEAR %in% train_years)
+
+  test_data <- model_data %>%
+    filter(YEAR == test_year)
+
+  test_years <- c(test_years, test_year)
+
+  # fit baseline model (logistic regression)
+  logit_model <- glm(
+    FireOccurred ~ MONTH + STATE + Fires_LastMonth + Fires_LastYear,
+    data = train_data,
+    family = binomial
+  )
+
+  # predict probabilities on the test set
+  logit_probs <- predict(logit_model, newdata = test_data, type = "response")
+
+  # compute AUC for logistic regression
+  logit_roc <- roc(test_data$FireOccurred, logit_probs, quiet = TRUE)
+  logit_auc <- c(logit_auc, as.numeric(logit_roc$auc))
+
+  # Fit second model (decision tree)
+  tree_model <- rpart(
+    FireOccurred ~ MONTH + STATE + Fires_LastMonth + Fires_LastYear,
+    data = train_data,
+    method = "class"
+  )
+
+  # predict class probabilities on the test set
+  tree_probs <- predict(tree_model, newdata = test_data, type = "prob")[, 2]
+
+  # compute AUC for decision tree
+  tree_roc <- roc(test_data$FireOccurred, tree_probs, quiet = TRUE)
+  tree_auc <- c(tree_auc, as.numeric(tree_roc$auc))
+}
+
+## 4.3 Cross validated AUC results
+# create a table showing AUC in each validation year
+auc_results <- data.frame(
+  Test_Year = test_years,
+  Logistic_Regression_AUC = logit_auc,
+  Decision_Tree_AUC = tree_auc
+)
+
+auc_results
+
+# compute average AUC for each model across all validation folds
+mean_logit_auc <- mean(logit_auc, na.rm = TRUE)
+mean_tree_auc  <- mean(tree_auc, na.rm = TRUE)
+
+mean_logit_auc
+mean_tree_auc
+
+# create a summary table of average performance
+auc_summary <- data.frame(
+  Model = c("Logistic Regression", "Decision Tree"),
+  Mean_AUC = c(mean_logit_auc, mean_tree_auc)
+)
+
+auc_summary
+
+## 4.4 Diagnostic plot: AUC over time
+# convert results to long format for plotting
+auc_plot_data <- auc_results %>%
+  tidyr::pivot_longer(
+    cols = c(Logistic_Regression_AUC, Decision_Tree_AUC),
+    names_to = "Model",
+    values_to = "AUC"
+  )
+
+# plot cross-validated AUC over validation years
+ggplot(auc_plot_data, aes(x = Test_Year, y = AUC, color = Model)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Time-Aware Cross-Validated AUC by Test Year",
+    x = "Test Year",
+    y = "AUC"
+  ) +
+  theme_minimal(base_size = 14)
+
+## 4.5 Boxplot of AUC values
+# create diagnostic plot for performance across folds
+ggplot(auc_plot_data, aes(x = Model, y = AUC, fill = Model)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(
+    title = "Distribution of Cross-Validated AUC by Model",
+    x = "Model",
+    y = "AUC"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "none")
+```
+```{r}
+## Interpretation of Model Validation Results
+# I used a time-aware cross-validation approach was used. In each iteration, the 
+# models were trained using data from earlier years and evaluated on the following 
+# year. This prevents data leakage and ensures that the models are tested in a
+# forecasting setting where only past information is available when making
+# predictions. The predictive performance of each model was evaluated using
+# the Area Under the ROC (AUC). AUC measures how well a model differentiates 
+# state-month observations where a wildfire occurred and those where no wildfire 
+# occurred. Values closer to 1 indicate stronger predictive performance, while 
+# values near 0.5 indicate performance similar to random guessing.
+#
+# Comparison of Model Performance
+# The average cross-validated AUC values show clear differences between the two
+# models:
+#   - Logistic Regression Mean AUC: 0.83
+#   - Decision Tree Mean AUC: 0.63
+# This result indicates that the logistic regression model performs better than
+# the decision tree model at predicting wildfire occurrence. An AUC of 
+# approx 0.83 suggests that the logistic regression model has stronger ability.
+# In contrast, the decision tree model achieves a considerably lower average AUC
+# of about 0.63, which indicates weaker predictive performance. 
+#
+# The time-aware validation plot shows how model performance changes across test
+# years. The logistic regression model consistently achieves AUC values between
+# approx 0.79 and 0.87, indicating stable predictive performance over time. This
+# suggests that the relationships captured by the logistic regression model
+# generalize well to future years. In comparison, the decision tree model shows
+# more variability in performance across validation years. In some years, such 
+# as 1998 and 2014, the decision tree produces AUC values close to 0.5, which is
+# equivalent to random classification. This instability shows that the decision
+# tree model may be overfitting the training data and failing to generalize 
+# well to unseen years.
+#
+# The boxplot comparing the distribution of cross-validated AUC values further
+# highlights the difference between the two models. The logistic regression model
+# has a higher median AUC and a relatively narrow spread of values, indicating
+# both strong and consistent performance across validation folds. In constrast,
+# the decision tree model has a lower median AUC and greater variability. The
+# presence of lower outliers further suggests that the decision tree 
+# sometimes may perform poorly when predicting wildfire occurrence in certain 
+# years.
+#
+# The results indicate that logistic regression provides better predictive
+# performance than the decision tree model for this dataset. The logistic 
+# regression model achieves higher AUC values and demonstrates more consistent
+# performance across validation years. This suggests that the relationship 
+# between the predictors and wildfire occurrence may be relatively smooth and
+# well-captured by a linear model. Logistic regression may outperform the 
+# decision tree because the underlying relationship between predictors and
+# wildfire occurrence appears approx linear in the log-odds sacle, while the
+# tree model may have high variance because of recursive partitioning. While 
+# decision trees can capture nonlinear relationship and interactions, 
+# in this case the simpler logistic regression model appears to generalize 
+# better to future data.
+```
+
+## 5. Summary
+```{r}
+# The goal of this final project was to explore patterns in wildfire activity
+# across the United States and to build a model that could help predict whether
+# a notable wildfire might occur in a given state and month. The project began
+# with exploratory data analysis to better understand how wildfire activity
+# changes over time and across different regions.
+#
+# The exploratory analysis revealed several clear patterns. First, the number
+# of wildfires varies noticeably from year to year, suggesting that wildfire 
+# activity is influenced by changing environmental conditions such as climate, 
+# drought, and vegetation dryness. Second, there is a strong seasonal pattern
+# in wildfire occurrence. Fires become more common as the year is nearing the 
+# warmer months, with the highest levels typically occurring during the summer,
+# especially between June and August. This is valid as hotter
+# temperatures and drier vegetation make it easier for fires to start and spread.
+# Moreover, the analysis also showed that wildfire activity differs across states. 
+# Some regions experience more fires than others, likely because of regional
+# differences especially in climate, landscape, and land use.
+#
+# These observations helped me guide the modeling stage. The models used
+# variables that reflect the patterns found during the exploratory analysis. 
+# For example, the month variable was included to capture seasonal trends, the
+# state variable was used to account for geographic differences, and lagged
+# wildfire variables were included to capture the idea that wildfire activity
+# in the past may influence wildfire risk in the near future.
+#
+# Two predictive models were evaluated in this project: logistic regression and
+# a decision tree. Logistic regression was used as the baseline model because
+# it is simple, interpretable, and commonly used for predicting binary outcomes.
+# The decision tree model was also tested because it can capture more complex 
+# relationships between variables and identify combinations of conditions that
+# may lead to higher wildfire risk.
+#
+# I used a time-aware validation approach to evaluate the models fairly.
+# Instead of randomly splitting up the data, the models were trained on earlier
+# years of wildfire data and then tested on the following year. This approach
+# better reflected how the prediction models would be used in practice and 
+# prevents information from the future from influencing predictions about the 
+# past.
+# 
+# The results show that the logistic regression model performs better than the 
+# decision tree model for this dataset. Logistic regression had an average AUC
+# of about 0.83, which indicates strong ability to differentiate between months
+# with and without wildfire occurrence. The decision tree model achieved a lower
+# average AUC of about 0.63, and its performance varied more across years. This
+# suggests that the decision tree model may be more sensitive to fluctuations in
+# the data and does not generalize as well as the logistic regression model.
+#
+# To conclude, the results show that wildfire risk can be reasonably predicted
+# using information about seasonality, geographic location, and recent wildfire
+# history. The logistic regression model was able to capture these patterns in a 
+# consistent way and produced stable predictions across different years. While
+# the models in this project are relatively simple, they show how
+# historical wildfire data contains signs that can help identify periods and 
+# geographic locations that have a higher wildfire risk that may be able to help
+# people out in the future.
+```
